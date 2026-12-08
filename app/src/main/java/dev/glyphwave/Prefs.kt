@@ -44,4 +44,26 @@ class Prefs(ctx: Context) {
     var reverse: Boolean
         get() = sp.getBoolean("reverse", false)
         set(v) = sp.edit().putBoolean("reverse", v).apply()
+
+    /** Avvia il servizio all'accensione del telefono */
+    var startOnBoot: Boolean
+        get() = sp.getBoolean("boot", true)
+        set(v) = sp.edit().putBoolean("boot", v).apply()
+
+    /** Cosa fare quando arriva una notifica: vedi [NOTIF_OFF], [NOTIF_SYSTEM], [NOTIF_ICON] */
+    var notifMode: Int
+        get() = sp.getInt("notif", NOTIF_SYSTEM)
+        set(v) = sp.edit().putInt("notif", v).apply()
+
+    var waveMode: WaveMode
+        get() = if (sp.getInt("wave", 0) == 1) WaveMode.SCOPE else WaveMode.SCROLL
+        set(v) = sp.edit().putInt("wave", if (v == WaveMode.SCOPE) 1 else 0).apply()
+
+    companion object {
+        const val NOTIF_OFF = 0
+        /** Libera la Glyph per qualche secondo, così il sistema mostra la sua animazione */
+        const val NOTIF_SYSTEM = 1
+        /** Mostra un'icona "messaggio" che nasce dall'onda */
+        const val NOTIF_ICON = 2
+    }
 }

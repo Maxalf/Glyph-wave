@@ -8,15 +8,19 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Switch
@@ -29,6 +33,7 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var startBtn: Button
     private lateinit var accessBtn: Button
+    private lateinit var batteryBtn: Button
     private val ui = Handler(Looper.getMainLooper())
 
     private val red = Color.parseColor("#D71921")
@@ -87,7 +92,33 @@ class MainActivity : Activity() {
         col += header("Aspetto")
         col += slider("Luminosità", 10, 100, (prefs.brightness * 100).toInt()) { prefs.brightness = it / 100f }
         col += slider("Sensibilità audio", 50, 200, (prefs.sensitivity * 100).toInt()) { prefs.sensitivity = it / 100f }
+        col += radio(
+            listOf("Onda che scorre (segue volume e timbro)", "Oscilloscopio (forma d'onda reale)"),
+            if (prefs.waveMode == WaveMode.SCOPE) 1 else 0,
+        ) { prefs.waveMode = if (it == 1) WaveMode.SCOPE else WaveMode.SCROLL }
         col += switch("Onda da destra a sinistra", prefs.reverse) { prefs.reverse = it }
+
+        col += header("Notifiche durante la musica")
+        col += radio(
+            listOf(
+                "Lascia la Glyph al sistema per 8 s",
+                "Mostra un'icona messaggio",
+                "Ignora (l'animazione continua)",
+            ),
+            when (prefs.notifMode) { Prefs.NOTIF_ICON -> 1; Prefs.NOTIF_OFF -> 2; else -> 0 },
+        ) { prefs.notifMode = when (it) { 1 -> Prefs.NOTIF_ICON; 2 -> Prefs.NOTIF_OFF; else -> Prefs.NOTIF_SYSTEM } }
+        col += note("Vale per messaggi, email, chiamate e simili (rispetta \"Non disturbare\"). Richiede l'accesso alle notifiche.")
+
+        col += header("Avvio")
+        col += switch("Avvia all'accensione del telefono", prefs.startOnBoot) { prefs.startOnBoot = it }
+        batteryBtn = button("Escludi dall'ottimizzazione batteria") {
+            @Suppress("BatteryLife")
+            startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+            )
+        }
+        col += batteryBtn
+        col += note("Dopo il riavvio Android lascia attivare l'analisi audio solo dopo un tuo gesto: basta aprire l'app una volta o toccare la notifica \"tocca per attivare l'audio\". Il resto (Glyph, comandi) parte da solo.")
 
         col += header("Comandi con i colpetti")
         col += switch("Attivi", prefs.knocksEnabled) { prefs.knocksEnabled = it }
@@ -125,6 +156,14 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // Servizio partito all'accensione: ora che l'app è in primo piano si può attivare l'audio
+        if (GlyphWaveService.running && !GlyphWaveService.micActive) {
+            try {
+                startForegroundService(
+                    Intent(this, GlyphWaveService::class.java).setAction(GlyphWaveService.ACTION_ENABLE_AUDIO)
+                )
+            } catch (_: Throwable) {}
+        }
         refresh()
     }
 
@@ -136,6 +175,9 @@ class MainActivity : Activity() {
     private fun refresh() {
         startBtn.text = if (GlyphWaveService.running) "Ferma" else "Avvia"
         accessBtn.visibility = if (MediaHub.hasNotificationAccess(this)) View.GONE else View.VISIBLE
+        batteryBtn.visibility =
+            if (getSystemService(PowerManager::class.java)!!.isIgnoringBatteryOptimizations(packageName)) View.GONE
+            else View.VISIBLE
         status.text = if (GlyphWaveService.running) GlyphWaveService.status.ifEmpty { "Avvio…" }
         else if (GlyphOutput.isPhone4aPro() || GlyphOutput.isPhone3()) "Pronto." else "Questo telefono non ha la Glyph Matrix: vedrai solo l'anteprima."
         ui.postDelayed(::refresh, 300)
@@ -235,6 +277,21 @@ class MainActivity : Activity() {
         setPadding(0, dp(8), 0, dp(8))
         setOnCheckedChangeListener { _, c -> onChange(c); pushPrefs() }
     }
+
+    private fun radio(options: List<String>, selected: Int, onChange: (Int) -> Unit): View =
+        RadioGroup(this).apply {
+            setPadding(0, dp(4), 0, dp(4))
+            options.forEachIndexed { i, label ->
+                addView(RadioButton(this@MainActivity).apply {
+                    id = View.generateViewId()
+                    text = label
+                    setTextColor(Color.WHITE)
+                    buttonTintList = android.content.res.ColorStateList.valueOf(red)
+                    isChecked = i == selected
+                    setOnCheckedChangeListener { _, c -> if (c) { onChange(i); pushPrefs() } }
+                })
+            }
+        }
 
     private fun slider(label: String, min: Int, max: Int, value: Int, onChange: (Int) -> Unit): View {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(6), 0, dp(6)) }

@@ -11,15 +11,25 @@ android {
         applicationId = "dev.glyphwave"
         minSdk = 34
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
+    }
+
+    // Chiave fissa inclusa nel progetto: ogni APK compilato (anche su GitHub) ha la
+    // stessa firma, così gli aggiornamenti si installano sopra la versione precedente.
+    signingConfigs {
+        create("glyphwave") {
+            storeFile = file("glyphwave.keystore")
+            storePassword = "glyphwave"
+            keyAlias = "glyphwave"
+            keyPassword = "glyphwave"
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Firma con la chiave di debug così l'APK release è installabile subito.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("glyphwave")
         }
     }
     compileOptions {

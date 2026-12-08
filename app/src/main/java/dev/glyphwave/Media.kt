@@ -1,5 +1,6 @@
 package dev.glyphwave
 
+import android.app.Notification
 import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
@@ -11,13 +12,61 @@ import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.SystemClock
 import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
 import android.view.KeyEvent
 
 /**
- * Non fa nulla di suo: la sua sola presenza (con l'accesso alle notifiche concesso)
- * permette di leggere e comandare le sessioni multimediali delle altre app.
+ * Con l'accesso alle notifiche concesso permette di leggere e comandare le sessioni
+ * multimediali delle altre app, e segnala al visualizzatore le notifiche "vere"
+ * (messaggi, email, chiamate...) perché abbiano la precedenza sull'animazione.
  */
-class MediaListenerService : NotificationListenerService()
+class MediaListenerService : NotificationListenerService() {
+
+    private val alertedKeys = LinkedHashSet<String>()
+
+    override fun onNotificationPosted(sbn: StatusBarNotification, rankingMap: RankingMap?) {
+        if (!isRealAlert(sbn, rankingMap)) return
+        GlyphWaveService.onNotificationAlert(sbn.packageName)
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification) {
+        alertedKeys.remove(sbn.key)
+    }
+
+    private fun isRealAlert(sbn: StatusBarNotification, rankingMap: RankingMap?): Boolean {
+        if (sbn.packageName == packageName) return false
+        val n = sbn.notification
+        if (sbn.isOngoing) return false
+        if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return false
+        if (n.extras?.containsKey(Notification.EXTRA_MEDIA_SESSION) == true) return false
+        if (n.category in IGNORED_CATEGORIES) return false
+        if (rankingMap != null) {
+            val r = Ranking()
+            if (rankingMap.getRanking(sbn.key, r)) {
+                // Rispetta "Non disturbare" e ignora le notifiche silenziose
+                if (!r.matchesInterruptionFilter()) return false
+                if (r.importance < NotificationManager.IMPORTANCE_DEFAULT) return false
+            }
+        }
+        // Aggiornamenti della stessa notifica che non devono riavvisare
+        val alertOnce = n.flags and Notification.FLAG_ONLY_ALERT_ONCE != 0
+        if (alertOnce && sbn.key in alertedKeys) return false
+        alertedKeys += sbn.key
+        if (alertedKeys.size > 200) alertedKeys.remove(alertedKeys.first())
+        return true
+    }
+
+    private companion object {
+        val IGNORED_CATEGORIES = setOf(
+            Notification.CATEGORY_TRANSPORT,
+            Notification.CATEGORY_SERVICE,
+            Notification.CATEGORY_PROGRESS,
+            Notification.CATEGORY_SYSTEM,
+            Notification.CATEGORY_STATUS,
+            Notification.CATEGORY_NAVIGATION,
+        )
+    }
+}
 
 /** Eventi di riproduzione osservati. */
 interface MediaEvents {

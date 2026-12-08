@@ -5,9 +5,14 @@
 Visualizzatore audio per la **Glyph Matrix del Nothing Phone (4a) Pro** (13×13, 137 LED).
 Funziona anche sul Phone (3) (25×25).
 
-- La forma d'onda **viaggia da un lato all'altro** della matrice e si deforma con la musica:
-  il volume scorre lungo l'onda, i **bassi** gonfiano l'ondulazione lunga e ne accelerano la corsa,
-  i **medi** e gli **acuti** aggiungono increspature più strette, e sui colpi di cassa la linea si ispessisce.
+- La forma d'onda **viaggia da un lato all'altro** della matrice ed è costruita solo dall'audio reale:
+  ogni istante entra dal bordo con la sua ampiezza (i colpi di cassa diventano gobbe che scorrono),
+  il timbro decide quanto è fitta (suoni cupi → onde larghe, suoni brillanti → increspature strette)
+  e nel silenzio la linea resta piatta e ferma.
+- In alternativa, modalità **oscilloscopio**: la vera forma d'onda del suono, agganciata per non tremare.
+- **Notifiche** (messaggi, email, chiamate): durante la musica la Glyph viene lasciata al sistema
+  per 8 s, oppure compare un'icona "messaggio" che nasce dall'onda. Rispetta "Non disturbare".
+- **Avvio automatico** all'accensione del telefono.
 - I comandi **play/pausa, avanti, indietro** compaiono quando li richiami: le particelle che
   formano l'onda volano a comporre l'icona, poi si sciolgono di nuovo nell'onda.
 
@@ -51,6 +56,19 @@ installa direttamente).
    player attivo (Spotify, YouTube Music…). Senza, i comandi vanno lo stesso, ma in modo più grezzo.
 4. Fai partire la musica e capovolgi il telefono.
 
+### Avvio automatico
+Dopo un riavvio Glyph Wave parte da solo, ma Android 14/15 non permette a un'app avviata
+in background di analizzare l'audio finché l'utente non fa un gesto. Quindi:
+- basta **aprire l'app una volta**, oppure
+- toccare la notifica **"tocca per attivare l'audio"** che compare quando parte la musica.
+
+Conviene anche toccare **Escludi dall'ottimizzazione batteria** nell'app.
+
+### Aggiornare l'app
+Il progetto contiene una chiave di firma fissa (`app/glyphwave.keystore`), così ogni APK
+compilato si installa sopra il precedente. Solo il passaggio dalla versione 1.0 (firmata con
+una chiave casuale) alla 1.1 richiede di **disinstallare prima la vecchia versione**.
+
 ### Se la matrice resta spenta
 L'SDK Nothing usa la chiave di sviluppo `test` (va bene per uso personale). Se la
 registrazione fallisce, attiva la modalità debug del Glyph via ADB (si disattiva da
@@ -77,5 +95,6 @@ registrazione schermo/audio a ogni avvio. Alcune app vietano la cattura del loro
 | `Media.kt` | collegamento al player attivo e comandi |
 | `KnockDetector.kt` | riconoscimento dei colpetti e del telefono a faccia in giù |
 | `GlyphOutput.kt` | invio dei frame alla Glyph Matrix (Glyph Matrix Developer Kit 2.0) |
-| `GlyphWaveService.kt` | servizio in primo piano: ciclo a 30 fps, menu comandi, notifica |
+| `GlyphWaveService.kt` | servizio in primo piano: ciclo a 30 fps, menu comandi, notifiche, avvio automatico |
+| `BootReceiver.kt` | avvio all'accensione |
 | `MainActivity.kt` | schermata con anteprima live e impostazioni |

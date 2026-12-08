@@ -9,9 +9,13 @@ import android.media.audiofx.Visualizer
 import android.media.projection.MediaProjection
 import android.util.Log
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -162,6 +166,10 @@ class AudioAnalyzer {
     private var beat = 0f
     private var lastBeatMs = 0L
     private var silentSince = 0L
+    private var peakMax = 0.03f
+    private var scopeMax = 0.03f
+    private val lp = FloatArray(size)
+    private var centroidHz = 300f
 
     /** Guadagno manuale (impostazione "sensibilità"), 0.5..2. */
     var sensitivity = 1f
@@ -207,6 +215,56 @@ class AudioAnalyzer {
 
         out.bass = smooth[0]; out.mid = smooth[1]; out.treble = smooth[2]
         out.level = smooth[3]; out.beat = beat
+
+        // Ampiezza istantanea: segue da vicino ogni colpo, con un'espansione che
+        // separa bene i passaggi forti da quelli piano
+        peakMax = max(rms, max(peakMax * Math.pow(0.7, dt.toDouble()).toFloat(), 0.03f))
+        val pk = min(1f, rms / peakMax * sensitivity * 1.15f).let { it.toDouble().pow(1.25).toFloat() }
+        out.peak += (pk - out.peak) * (if (pk > out.peak) 0.85f else 0.35f)
+
+        // Timbro: baricentro dello spettro su scala logaritmica 150 Hz .. 4 kHz
+        var num = 0f; var den = 0f
+        for (k in 1 until size / 2) { val m = sqrt(re[k] * re[k] + im[k] * im[k]); num += k * m; den += m }
+        if (den > 0f) {
+            val hz = num / den * binHz
+            centroidHz += (hz - centroidHz) * 0.25f
+            val cn = (ln(max(hz, 150f) / 150f) / ln(4000f / 150f)).coerceIn(0f, 1f)
+            out.centroid += (cn - out.centroid) * 0.25f
+        }
+
+        computeScope(src.sampleRate, out.scope, dt)
+    }
+
+    /**
+     * Forma d'onda per l'oscilloscopio: filtrata (resta leggibile su poche colonne),
+     * agganciata a un passaggio per lo zero in salita (così non trema) e ricampionata.
+     */
+    private fun computeScope(rate: Int, dst: FloatArray, dt: Float) {
+        // Finestra e filtro si adattano al timbro: ~2 periodi della frequenza dominante
+        val fc = max(900f, centroidHz * 1.5f)
+        val a = 1f - exp(-2f * PI.toFloat() * fc / rate)
+        var y = 0f
+        for (i in 0 until size) { y += (samples[i] - y) * a; lp[i] = y }
+        val win = (rate * 2.2f / centroidHz).toInt().coerceIn((rate * 0.003f).toInt(), size / 2)
+        var start = size - win
+        var best = 0f
+        for (i in 64 until size - win) {
+            if (lp[i - 1] < 0f && lp[i] >= 0f) {
+                val slope = lp[i] - lp[i - 1]
+                if (slope > best) { best = slope; start = i }
+            }
+        }
+        var m = 0f
+        for (i in start until start + win) m = max(m, abs(lp[i]))
+        scopeMax = max(m, max(scopeMax * Math.pow(0.6, dt.toDouble()).toFloat(), 0.02f))
+        val pts = dst.size
+        for (k in 0 until pts) {
+            val pos = start + k * (win - 1f) / (pts - 1)
+            val i0 = pos.toInt().coerceIn(0, size - 2)
+            val fr = pos - i0
+            val v = ((lp[i0] * (1 - fr) + lp[i0 + 1] * fr) / scopeMax * sensitivity).coerceIn(-1f, 1f)
+            dst[k] += (v - dst[k]) * 0.6f
+        }
     }
 
     private fun decay(out: AudioFeatures, dt: Float) {
@@ -214,6 +272,8 @@ class AudioAnalyzer {
         out.level -= out.level * k; out.bass -= out.bass * k
         out.mid -= out.mid * k; out.treble -= out.treble * k
         out.beat = 0f
+        out.peak -= out.peak * min(1f, dt * 8f)
+        for (i in out.scope.indices) out.scope[i] -= out.scope[i] * k
         for (b in 0 until 4) smooth[b] -= smooth[b] * k
     }
 

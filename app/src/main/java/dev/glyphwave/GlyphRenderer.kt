@@ -10,16 +10,29 @@ import kotlin.math.pow
 import kotlin.math.sin
 
 /** Icone dei comandi. */
-enum class GlyphIcon { PLAY, PAUSE, NEXT, PREV }
+enum class GlyphIcon { PLAY, PAUSE, NEXT, PREV, MESSAGE }
 
-/** Caratteristiche audio normalizzate 0..1, prodotte da [AudioAnalyzer]. */
-class AudioFeatures {
+/** Come si disegna l'onda. */
+enum class WaveMode {
+    /** L'audio scorre da un lato all'altro: ampiezza = volume reale, densità = timbro. */
+    SCROLL,
+    /** Oscilloscopio: la vera forma d'onda dell'audio, sincronizzata. */
+    SCOPE,
+}
+
+/** Caratteristiche audio prodotte da [AudioAnalyzer] (0..1, tranne [scope] che è -1..1). */
+class AudioFeatures(scopePoints: Int) {
     var level = 0f
     var bass = 0f
     var mid = 0f
     var treble = 0f
     var beat = 0f
-    fun clear() { level = 0f; bass = 0f; mid = 0f; treble = 0f; beat = 0f }
+    /** Ampiezza istantanea normalizzata, reattiva (attacco e rilascio rapidi). */
+    var peak = 0f
+    /** Brillantezza del suono (baricentro spettrale) 0 = cupo, 1 = brillante. */
+    var centroid = 0f
+    /** Forma d'onda reale ricampionata sulle colonne della matrice. */
+    val scope = FloatArray(scopePoints)
 }
 
 /**
@@ -49,15 +62,18 @@ class GlyphRenderer(val n: Int) {
     private var icon: GlyphIcon? = null
     private var prog = 1f
     private var dur = 0.5f
-    private val ph = FloatArray(3)
-    private val hist = FloatArray(n * 4 + 8)
+    // Storia dell'audio che scorre: ampiezza e fase di ogni campione (SPC campioni per colonna)
+    private val histMag = FloatArray(n * SPC + 4)
+    private val histPh = FloatArray(n * SPC + 4)
     private var scroll = 0f
+    private var phase = 0f
     private var activity = 0f
     private val prev = FloatArray(n * n)
     private val acc = FloatArray(n * n)
 
     /** 1 = onda da sinistra verso destra, -1 = da destra verso sinistra. */
     var direction = 1
+    var mode = WaveMode.SCROLL
     /** Luminosità globale 0..1. */
     var brightness = 1f
     /** true mentre c'è musica in riproduzione. */
@@ -128,24 +144,28 @@ class GlyphRenderer(val n: Int) {
 
     private fun waveY(xIn: Float, f: AudioFeatures): Float {
         val x = if (direction >= 0) xIn else (n - 1) - xIn
-        val k1 = TAU / (n * 1.1f); val k2 = TAU / (n * 0.5f); val k3 = TAU / (n * 0.27f)
-        val a1 = 0.65f + 0.35f * f.bass
-        val a2 = 0.55f * f.mid
-        val a3 = 0.35f * f.treble
-        var s = a1 * sin(k1 * x - ph[0]) + a2 * sin(k2 * x - ph[1]) + a3 * sin(k3 * x - ph[2])
-        s /= max(1f, a1 + a2 + a3) * 0.85f
-        s = s.coerceIn(-1f, 1f)
-        // inviluppo: storia del volume che scorre lungo la matrice
-        val pos = x * 4 + scroll
-        val i0 = pos.toInt().coerceAtMost(hist.size - 1)
-        val i1 = (i0 + 1).coerceAtMost(hist.size - 1)
-        val fr = pos - floor(pos)
-        val e = hist[i0] * (1 - fr) + hist[i1] * fr
         val xl = floor(xIn).toInt().coerceIn(0, n - 1)
         val xr = min(n - 1, xl + 1)
         val t = xIn - xl
-        val rm = room[xl] * (1 - t) + room[xr] * t
-        return c + s * e * max(0f, rm - 0.35f)
+        val rm = max(0f, room[xl] * (1 - t) + room[xr] * t - 0.35f)
+        val v = when (mode) {
+            WaveMode.SCOPE -> {
+                val sx = x.coerceIn(0f, n - 1f)
+                val i0 = floor(sx).toInt().coerceIn(0, n - 1)
+                val i1 = min(n - 1, i0 + 1)
+                val fr = sx - i0
+                (f.scope[i0] * (1 - fr) + f.scope[i1] * fr) * activity
+            }
+            WaveMode.SCROLL -> {
+                val pos = (x * SPC + scroll).coerceIn(0f, histMag.size - 1.001f)
+                val i0 = pos.toInt()
+                val fr = pos - i0
+                val m = histMag[i0] * (1 - fr) + histMag[i0 + 1] * fr
+                val ph = histPh[i0] * (1 - fr) + histPh[i0 + 1] * fr
+                m * sin(ph)
+            }
+        }
+        return c + v.coerceIn(-1f, 1f) * rm
     }
 
     fun update(dt: Float, f: AudioFeatures) {
@@ -154,16 +174,18 @@ class GlyphRenderer(val n: Int) {
         if (targetVisibility == 0f && visibility < 0.01f) visibility = 0f
         if (targetVisibility == 1f && visibility > 0.99f) visibility = 1f
 
-        val speed = n * 0.45f * (1 + 0.6f * f.bass)         // colonne al secondo
-        val ks = floatArrayOf(TAU / (n * 1.1f), TAU / (n * 0.5f), TAU / (n * 0.27f))
-        val mult = floatArrayOf(1f, 1.35f, 1.9f)
-        for (i in 0 until 3) ph[i] = (ph[i] + ks[i] * speed * mult[i] * dt) % (TAU * 1000f)
-        scroll += speed * 4 * dt
-        val lvl = (0.15f + 0.85f * f.level) * activity
+        // Ogni nuovo campione entra dal bordo e scorre: ampiezza = volume reale dell'istante,
+        // passo di fase = timbro (suoni cupi -> onde larghe, suoni brillanti -> onde fitte).
+        // Nessun movimento inventato: in silenzio la linea resta piatta e ferma.
+        val speed = n * 0.55f                                // colonne al secondo
+        scroll += speed * SPC * dt
         while (scroll >= 1f) {
             scroll -= 1f
-            System.arraycopy(hist, 0, hist, 1, hist.size - 1)
-            hist[0] = lvl
+            phase = (phase + PI.toFloat() * (0.28f + 0.62f * f.centroid) / SPC) % (TAU * 64f)
+            System.arraycopy(histMag, 0, histMag, 1, histMag.size - 1)
+            System.arraycopy(histPh, 0, histPh, 1, histPh.size - 1)
+            histMag[0] = f.peak * activity
+            histPh[0] = phase
         }
         prog = min(1f, prog + dt / dur)
         flash = max(0f, flash - dt * 2.5f)
@@ -224,6 +246,7 @@ class GlyphRenderer(val n: Int) {
 
     companion object {
         private val TAU = (2 * PI).toFloat()
+        private const val SPC = 2 // campioni di storia per colonna
     }
 }
 
@@ -275,6 +298,21 @@ object Icons {
         ".............",
     )
     private val PREV = NEXT.map { it.reversed() }.toTypedArray()
+    private val MESSAGE = arrayOf(
+        ".............",
+        ".............",
+        "...#######...",
+        "..#.......#..",
+        "..#.......#..",
+        "..#.#.#.#.#..",
+        "..#.......#..",
+        "..#.......#..",
+        "...##.#####..",
+        "....#.#......",
+        "....##.......",
+        ".............",
+        ".............",
+    )
 
     /** Pixel accesi dell'icona come coppie [x, y], adattati alla dimensione della matrice. */
     fun pixels(icon: GlyphIcon, n: Int): List<IntArray> {
@@ -283,6 +321,7 @@ object Icons {
             GlyphIcon.PAUSE -> PAUSE
             GlyphIcon.NEXT -> NEXT
             GlyphIcon.PREV -> PREV
+            GlyphIcon.MESSAGE -> MESSAGE
         }
         val out = ArrayList<IntArray>()
         val k = max(1, n / 13)

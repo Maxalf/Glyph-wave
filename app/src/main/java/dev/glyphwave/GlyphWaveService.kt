@@ -16,6 +16,7 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.SystemClock
 import android.graphics.drawable.Icon
+import android.util.Log
 import kotlin.math.min
 
 /**
@@ -38,7 +39,7 @@ class GlyphWaveService : Service(), MediaEvents {
     private var knocks: KnockDetector? = null
     private var source: AudioSource? = null
     private val analyzer = AudioAnalyzer()
-    private val features = AudioFeatures()
+    private lateinit var features: AudioFeatures
     private lateinit var frame: IntArray
 
     private var initialized = false
@@ -53,14 +54,24 @@ class GlyphWaveService : Service(), MediaEvents {
     private var lastOwnCommandMs = 0L
     private var lingerUntil = 0L
 
+    // Notifiche di altre app
+    private var suspendUntil = 0L
+    private var lastAlertMs = 0L
+    private var audioPromptShown = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action ?: return START_NOT_STICKY
+        // intent null = il sistema ha riavviato il servizio dopo averlo chiuso
+        val action = intent?.action ?: ACTION_BOOT
         when (action) {
             ACTION_START -> {
-                if (!initialized) begin(intent!!)
+                if (!initialized) begin(intent!!, fromBoot = false)
+                else if (!micActive) enableAudio() else refreshForeground()
             }
+            ACTION_BOOT -> if (!initialized) begin(intent ?: Intent(), fromBoot = true) else refreshForeground()
+            ACTION_ENABLE_AUDIO -> if (!initialized) begin(Intent(), fromBoot = false)
+            else if (!micActive) enableAudio() else refreshForeground()
             ACTION_STOP -> { shutdown(); return START_NOT_STICKY }
             ACTION_PREFS -> if (initialized) handler.post { applyPrefs() }
             ACTION_TOGGLE, ACTION_NEXT, ACTION_PREV -> {
@@ -74,22 +85,35 @@ class GlyphWaveService : Service(), MediaEvents {
                 }
             }
         }
-        return START_NOT_STICKY
+        return if (initialized) START_STICKY else START_NOT_STICKY
     }
 
-    private fun begin(intent: Intent) {
+    private fun begin(intent: Intent, fromBoot: Boolean) {
         prefs = Prefs(this)
         val projData: Intent? = intent.getParcelableExtra(EXTRA_PROJECTION, Intent::class.java)
-        val useCapture = prefs.useCapture && projData != null
+        val useCapture = !fromBoot && prefs.useCapture && projData != null
 
-        var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        // All'accensione Android non permette di avviare subito un servizio "microfono":
+        // si parte come servizio generico e l'audio si attiva appena possibile (enableAudio).
+        var type = if (fromBoot) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        else ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         if (useCapture) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-        startForeground(NOTIF_ID, buildNotification(), type)
+        try {
+            startForeground(NOTIF_ID, buildNotification(), type)
+        } catch (t: Throwable) {
+            Log.w("GlyphWave", "Impossibile avviare il servizio", t)
+            stopSelf()
+            return
+        }
+        fgType = type
+        micActive = !fromBoot
+        instance = this
 
         thread = HandlerThread("glyph-render").apply { start() }
         handler = Handler(thread.looper)
         glyph = GlyphOutput(this)
         renderer = GlyphRenderer(glyph.size)
+        features = AudioFeatures(glyph.size)
         frame = IntArray(glyph.size * glyph.size)
         matrixSize = glyph.size
         initialized = true
@@ -116,6 +140,7 @@ class GlyphWaveService : Service(), MediaEvents {
     private fun applyPrefs() {
         renderer.brightness = prefs.brightness
         renderer.direction = if (prefs.reverse) -1 else 1
+        renderer.mode = prefs.waveMode
         analyzer.sensitivity = prefs.sensitivity
         knocks?.threshold = prefs.knockThreshold
         knocks?.stop()
@@ -151,8 +176,85 @@ class GlyphWaveService : Service(), MediaEvents {
         renderer.render(frame)
         lastFrame = frame.copyOf()
 
-        if (renderer.visibility > 0f) glyph.push(frame) else glyph.release()
+        // Durante una notifica la matrice resta al sistema
+        if (renderer.visibility > 0f && now >= suspendUntil) glyph.push(frame) else glyph.release()
         if (++statusCounter % 10 == 0) status = buildStatus()
+
+        // Avviato all'accensione e l'audio non arriva: chiede un tocco per attivarlo
+        if (!micActive && !audioPromptShown && media.playing &&
+            (sourceError != null || analyzer.silent)
+        ) showAudioPrompt()
+    }
+
+    // ---------- Notifiche di altre app ----------
+
+    private fun alert() {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastAlertMs < 1500) return
+        lastAlertMs = now
+        // Matrice spenta: il sistema gestisce già la notifica da solo
+        if (renderer.visibility <= 0f && renderer.targetVisibility == 0f) return
+        when (prefs.notifMode) {
+            Prefs.NOTIF_SYSTEM -> {
+                suspendUntil = now + NOTIF_SYSTEM_MS
+                glyph.release()
+            }
+            Prefs.NOTIF_ICON -> {
+                menuOpen = false
+                renderer.show(GlyphIcon.MESSAGE)
+                renderer.flash()
+                toastUntil = now + NOTIF_ICON_MS
+                lingerUntil = now + LINGER_MS
+            }
+        }
+    }
+
+    // ---------- Attivazione dell'audio dopo l'avvio automatico ----------
+
+    private fun enableAudio() {
+        val capture = source is PlaybackCaptureSource
+        var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        if (capture) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        try {
+            startForeground(NOTIF_ID, buildNotification(), type)
+        } catch (t: Throwable) {
+            Log.w("GlyphWave", "Attivazione audio non consentita ora", t)
+            refreshForeground()
+            return
+        }
+        fgType = type
+        micActive = true
+        audioPromptShown = false
+        getSystemService(NotificationManager::class.java)!!.cancel(PROMPT_ID)
+        if (!capture) handler.post {
+            source?.stop()
+            source = VisualizerSource()
+            sourceError = source?.start()
+        }
+    }
+
+    /** Ripete startForeground con il tipo attuale (richiesto dopo ogni startForegroundService). */
+    private fun refreshForeground() {
+        try { startForeground(NOTIF_ID, buildNotification(), fgType) } catch (t: Throwable) {
+            Log.w("GlyphWave", "startForeground fallito", t)
+        }
+    }
+    private var fgType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+
+    private fun showAudioPrompt() {
+        audioPromptShown = true
+        val pi = PendingIntent.getForegroundService(
+            this, 10, Intent(this, GlyphWaveService::class.java).setAction(ACTION_ENABLE_AUDIO),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val n = Notification.Builder(this, CHANNEL_PROMPT)
+            .setSmallIcon(R.drawable.ic_stat_wave)
+            .setContentTitle("Glyph Wave: tocca per attivare l'audio")
+            .setContentText("Dopo il riavvio Android richiede un tocco per analizzare la musica")
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .build()
+        getSystemService(NotificationManager::class.java)!!.notify(PROMPT_ID, n)
     }
     private var statusCounter = 0
 
@@ -232,6 +334,9 @@ class GlyphWaveService : Service(), MediaEvents {
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL, "Glyph Wave", NotificationManager.IMPORTANCE_LOW)
         )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_PROMPT, "Attivazione audio", NotificationManager.IMPORTANCE_DEFAULT)
+        )
         fun pi(action: String, req: Int) = PendingIntent.getService(
             this, req, Intent(this, GlyphWaveService::class.java).setAction(action),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
@@ -258,6 +363,7 @@ class GlyphWaveService : Service(), MediaEvents {
         append(if (glyph.supported) (if (glyph.ready) "Glyph: collegata" else "Glyph: in attesa…") else "Glyph: non presente (solo anteprima)")
         glyph.error?.let { append(" — ").append(it) }
         append("\nAudio: ").append(source?.label ?: "—")
+        if (!micActive) append(" — in attesa di attivazione (apri l'app o tocca la notifica)")
         sourceError?.let { append(" — ").append(it) }
         if (media.playing && analyzer.silent) append(" — ricevo solo silenzio: prova la cattura riproduzione")
         append("\nPlayer: ")
@@ -279,7 +385,10 @@ class GlyphWaveService : Service(), MediaEvents {
             }
         }
         running = false
+        micActive = false
+        instance = null
         lastFrame = null
+        getSystemService(NotificationManager::class.java)?.cancel(PROMPT_ID)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -301,11 +410,17 @@ class GlyphWaveService : Service(), MediaEvents {
         const val ACTION_TOGGLE = "dev.glyphwave.TOGGLE"
         const val ACTION_NEXT = "dev.glyphwave.NEXT"
         const val ACTION_PREV = "dev.glyphwave.PREV"
+        const val ACTION_BOOT = "dev.glyphwave.BOOT"
+        const val ACTION_ENABLE_AUDIO = "dev.glyphwave.ENABLE_AUDIO"
         const val EXTRA_PROJECTION = "projection"
         const val EXTRA_RESULT_CODE = "resultCode"
 
         private const val CHANNEL = "glyphwave"
+        private const val CHANNEL_PROMPT = "glyphwave_prompt"
         private const val NOTIF_ID = 7
+        private const val PROMPT_ID = 8
+        private const val NOTIF_SYSTEM_MS = 8000L
+        private const val NOTIF_ICON_MS = 1800L
         private const val FRAME_MS = 33L
         private const val MENU_TIMEOUT_MS = 3500L
         private const val TOAST_MS = 1100L
@@ -315,6 +430,16 @@ class GlyphWaveService : Service(), MediaEvents {
         @Volatile var lastFrame: IntArray? = null
         @Volatile var matrixSize = 13
         @Volatile var status: String = ""
+        /** false se il servizio è partito all'accensione e l'audio non è ancora attivo */
+        @Volatile var micActive = false
+        @Volatile private var instance: GlyphWaveService? = null
+
+        /** Chiamato dal listener delle notifiche quando arriva un messaggio, una mail, ecc. */
+        fun onNotificationAlert(@Suppress("UNUSED_PARAMETER") pkg: String) {
+            val s = instance ?: return
+            if (!s.initialized) return
+            s.handler.post { s.alert() }
+        }
         @Volatile private var sourceError: String? = null
 
         fun send(ctx: Context, action: String) =
